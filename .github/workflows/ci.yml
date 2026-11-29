@@ -37,13 +37,34 @@ jobs:
       - name: Lint without Bluetooth and network
         if: runner.os == 'Linux'
         run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
-      - name: C example against the header
-        if: runner.os != 'Windows'
+      - name: C and C++ ABI consumers
         shell: bash
         run: |
           cargo build --locked -p velocore-ffi
-          cc -Wall -Wextra -Werror -std=c11 -D_POSIX_C_SOURCE=199309L examples/c/demo.c -Icrates/velocore-ffi/include -Ltarget/debug -lvelocore -o demo
-          LD_LIBRARY_PATH=target/debug DYLD_LIBRARY_PATH=target/debug ./demo
+          if [ "$RUNNER_OS" = Windows ]; then
+            cc=clang; cxx=clang++; suffix=.exe
+            link=(target/debug/velocore.dll.lib)
+          else
+            cc=cc; cxx=c++; suffix=
+            link=(-Ltarget/debug -lvelocore)
+          fi
+          "$cc" -Wall -Wextra -Werror -std=c11 tests/c/abi.c -Icrates/velocore-ffi/include "${link[@]}" -o "abi-c$suffix"
+          "$cxx" -Wall -Wextra -Werror -x c++ -std=c++11 tests/c/abi.c -x none -Icrates/velocore-ffi/include "${link[@]}" -o "abi-cpp$suffix"
+          "$cc" -Wall -Wextra -Werror -std=c11 -D_POSIX_C_SOURCE=199309L examples/c/demo.c -Icrates/velocore-ffi/include "${link[@]}" -o "demo$suffix"
+          export PATH="$PWD/target/debug:$PATH"
+          export LD_LIBRARY_PATH="$PWD/target/debug"
+          export DYLD_LIBRARY_PATH="$PWD/target/debug"
+          "./abi-c$suffix"
+          "./abi-cpp$suffix"
+          "./demo$suffix"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: runner.os == 'Linux'
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Java FFM ABI consumer
+        if: runner.os == 'Linux'
+        run: java --enable-native-access=ALL-UNNAMED tests/java/AbiChecks.java "$PWD/target/debug/libvelocore.so"
 
   web:
     name: Browser WebAssembly

@@ -20,8 +20,8 @@ README.md describes what it does; this file is for working on the code.
   with simulated devices. Engine behaviour is tested against the fake with tokio's paused clock in `engine/tests.rs`.
 - `engine/execution.rs` owns target-specific tasks and clocks. Native shared pointers and futures retain thread safety; Wasm uses local tasks and Rc. Keep all sockets, runtime construction and btleplug dependencies native-only. Browser chooser calls must happen before yielding in a user gesture.
 - Features: `ble` (btleplug) and `network` (OpenBikeControl over TCP and mDNS), both on by default.
-- The C header is written by hand. ABI 3 selects SIM/ERG in settings; gear configuration is validated JSON. When `Snapshot`, `RoleStatus` or an exported function changes, update the header,
-  the layout test in `velocore-ffi`, the static asserts in `examples/c/demo.c`, and bump `VC_ABI_VERSION` when
+- The C header is written by hand. ABI 4 uses versioned ABI-owned layouts and explicit status codes; see `docs/c-api.md`. Keep ABI structs independent of engine structs, reserved bytes initialized, and all fallible exports inside the shared panic boundary. When an ABI struct or exported function changes, update the header,
+  the layout test in `velocore-ffi`, the C/C++ contract checks in `tests/c/abi.c`, and bump `VC_ABI_VERSION` when
   the change is incompatible.
 - Player-facing text never comes from this library. Errors are stable `ErrorKind` codes that hosts translate.
 - The protocol modules started as ports of VoxVelo's Java fitness library; their tests reuse its test vectors.

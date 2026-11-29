@@ -329,6 +329,11 @@ pub struct Handle {
 }
 
 impl Handle {
+	/// Whether the actor has stopped accepting commands.
+	pub fn is_closed(&self) -> bool {
+		self.commands.is_closed()
+	}
+
 	fn send(&self, command: Command) {
 		let _ = self.commands.send(command);
 	}

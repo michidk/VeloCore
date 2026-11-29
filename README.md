@@ -39,16 +39,25 @@ Device lists, events and devices to connect to cross as JSON; the per-frame read
 values are NaN. `examples/c/demo.c` rides a simulated trainer and is the shortest complete example:
 
 ```c
-VcEngine *engine = vc_create(0); /* VC_SIMULATED for simulated devices */
-vc_scan(engine, 20000);
-/* ... the player picks an entry of vc_devices() ... */
-vc_connect(engine, VC_ROLE_TRAINER, "{\"transport\":\"bluetooth\",\"id\":\"AA:BB:CC:DD:EE:FF\"}");
+VcEngineOptions options;
+VcEngine *engine = NULL;
+VcStatus status = vc_options_init(&options, sizeof options);
+if (status == VC_OK) status = vc_create(&options, &engine);
+if (status != VC_OK) { /* report vc_status_message(status) */ return 1; }
 
-VcRide ride = {.gradient = 0.06, .rolling_resistance = 0.004, .slope_scale = 1.0, .mass_kg = 85.0};
-vc_set_ride(engine, &ride);
-VcSnapshot s;
-vc_snapshot(engine, &s);
+VcRide ride;
+VcSnapshot snapshot;
+status = vc_ride_init(&ride, sizeof ride);
+if (status == VC_OK) status = vc_snapshot_init(&snapshot, sizeof snapshot);
+ride.gradient = 0.06;
+if (status == VC_OK) status = vc_set_ride(engine, &ride);
+if (status == VC_OK) status = vc_snapshot(engine, &snapshot);
+/* Check status before reading snapshot; connect devices and drain events as in the demo. */
+vc_destroy(&engine);
 ```
+
+The [C API contract](docs/c-api.md) defines status codes, ownership, threading, structure versioning and JSON schemas.
+All fallible calls return `VcStatus`; command success means submission, while snapshots/events/diagnostics report hardware results.
 
 The game stores the device JSON of each role in its own config and hands it back with `vc_remember` on the next
 start, so devices reconnect in the background. It also translates the error codes in `VcRoleStatus` for the player.
@@ -140,9 +149,9 @@ let gears = GearConfig::new(vec![0.8, 1.2, 1.8, 2.6, 3.8], 3).unwrap();
 Pass `gears` to `set_gears` and `Settings { control_mode: ControlMode::Erg, ..Settings::default() }` to `set_settings`.
 A gear list has 1 to 64 finite, strictly increasing values in 0.1..100. The starting gear is one-based.
 Changing the configuration selects its starting gear; resending an identical configuration preserves the rider's gear.
-The C API accepts `{"ratios":[0.8,1.2,1.8,2.6,3.8],"starting_gear":3}` through `vc_set_gears` and returns -1 on invalid input.
+The C API accepts `{"ratios":[0.8,1.2,1.8,2.6,3.8],"starting_gear":3}` through `vc_set_gears_json`; C hosts can pass an array through typed `vc_set_gears`. Invalid input returns `VC_INVALID_ARGUMENT`.
 `VcSettings.control_mode` uses `VC_MODE_SIM` or `VC_MODE_ERG`. `vc_set_workout_power` clears ownership with NaN.
-ABI 3 uses the `vc_*` function prefix, `Vc*` C types and `VC_*` constants. The snapshot remains 128 bytes; settings byte 3 selects the control mode. Hosts must use the matching VeloCore library and header.
+ABI 4 adds explicit statuses and versioned, ABI-owned structures. Snapshots are 136 bytes including an 8-byte header. Initialize structures with the supplied functions and use the matching header; ABI 3 hosts must migrate.
 
 `cargo run -p velocore --example virtual_road --no-default-features` demonstrates custom gears, dynamic ERG and workout
 handover against simulated devices. `examples/c/demo.c` demonstrates the C ABI and custom ratios.

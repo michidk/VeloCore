@@ -1,440 +1,497 @@
-//! The C ABI of velocore, declared in `include/velocore.h`.
-//!
-//! Every function returns at once and may be called from any thread, though games normally call them from their main
-//! thread once per frame. Structured data that varies in size (events, device lists, devices to connect to) crosses as
-//! UTF-8 JSON; the per-frame readings cross as the fixed `VcSnapshot` struct. Panics never unwind into the caller.
+//! Native ABI 4. See `include/velocore.h` and `docs/c-api.md` for ownership, threading and version negotiation.
+//! All pointers must be aligned, valid for the documented extent and non-overlapping with other arguments.
+//! Engine handles must originate here. Destruction requires exclusive access; no function accepts stale handles.
+
+mod types;
+pub use types::*;
 
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Duration;
+use velocore::{Backend, ControlMode, DeviceRef, Engine, GearConfig, Ride, Role, Settings, limits};
 
-use velocore::{Backend, ControlMode, DeviceRef, Engine, GearConfig, Ride, Role, Settings, Snapshot};
-
-/// Bumped on every incompatible change of this interface.
-pub const VC_ABI_VERSION: u32 = 3;
-/// `vc_create` flag: talk to simulated devices instead of the platform's Bluetooth stack.
-pub const VC_SIMULATED: u32 = 1;
+type Result<T> = std::result::Result<T, VcStatus>;
 
 pub struct VcEngine {
 	engine: Engine,
-	/// An event that did not fit the caller's buffer, kept for the next call.
 	pending: Mutex<Option<String>>,
 }
 
-#[repr(C)]
-pub struct VcSettings {
-	pub resistance_enabled: u8,
-	pub virtual_shifting: u8,
-	pub auto_reconnect: u8,
-	/// 0 SIM, 1 dynamic virtual-gearing ERG.
-	pub control_mode: u8,
-	pub intensity: f64,
-	pub grade_smoothing_s: f64,
-	pub wheel_circumference_m: f64,
+fn boundary(body: impl FnOnce() -> Result<()>) -> VcStatus {
+	catch_unwind(AssertUnwindSafe(body))
+		.unwrap_or(Err(VC_INTERNAL_ERROR))
+		.map_or_else(|s| s, |()| VC_OK)
 }
 
-#[repr(C)]
-pub struct VcRide {
-	pub gradient: f64,
-	pub rolling_resistance: f64,
-	pub slope_scale: f64,
-	pub mass_kg: f64,
-	pub drag_area_m2: f64,
-}
-
-fn guard<T>(fallback: T, body: impl FnOnce() -> T) -> T {
-	catch_unwind(AssertUnwindSafe(body)).unwrap_or(fallback)
-}
-
-/// # Safety
-/// `engine` must be null or a pointer returned by `vc_create` and not yet destroyed.
-unsafe fn engine<'a>(engine: *const VcEngine) -> Option<&'a VcEngine> {
-	// SAFETY: guaranteed by the caller.
-	unsafe { engine.as_ref() }
-}
-
-/// # Safety
-/// `text` must be null or a NUL-terminated string valid for the duration of the call.
-unsafe fn text(text: *const c_char) -> Option<String> {
-	if text.is_null() {
-		return None;
-	}
-	// SAFETY: guaranteed by the caller.
-	unsafe { CStr::from_ptr(text) }.to_str().ok().map(str::to_owned)
-}
-
-/// Copies `text` and a NUL into `buf` if it fits. Returns the size it needs, NUL included.
-///
-/// # Safety
-/// `buf` must be null or point to `cap` writable bytes.
-unsafe fn copy_out(text: &str, buf: *mut c_char, cap: usize) -> usize {
-	let needed = text.len() + 1;
-	if !buf.is_null() && needed <= cap {
-		// SAFETY: guaranteed by the caller; `needed <= cap`.
-		unsafe {
-			std::ptr::copy_nonoverlapping(text.as_ptr(), buf.cast(), text.len());
-			*buf.add(text.len()) = 0;
+// Every fallible export shares the same panic boundary and pointer contract.
+macro_rules! export {
+	($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block) => {
+		$(#[$meta])*
+		/// # Safety
+		/// Pointers and handle lifetimes must satisfy the contract in `include/velocore.h`.
+		#[unsafe(no_mangle)]
+		pub unsafe extern "C" fn $name($($arg: $ty),*) -> VcStatus {
+			boundary(|| $body)
 		}
-	}
-	needed
+	};
 }
 
-fn role(value: u8) -> Option<Role> {
-	Role::from_u8(value)
+unsafe fn header<T>(p: *const T) -> Result<VcHeader> {
+	if p.is_null() {
+		return Err(VC_INVALID_ARGUMENT);
+	}
+	// Read only the baseline header until the caller's allocation extent has been checked.
+	let h = unsafe { p.cast::<VcHeader>().read() };
+	if h.abi_version != VC_ABI_VERSION || (h.struct_size as usize) < size_of::<T>() {
+		return Err(VC_INCOMPATIBLE_ABI);
+	}
+	Ok(h)
+}
+unsafe fn input<T: Copy>(p: *const T) -> Result<T> {
+	unsafe {
+		header(p)?;
+		Ok(p.read())
+	}
+}
+unsafe fn init<T>(out: *mut T, size: u32, value: T) -> Result<()> {
+	if out.is_null() {
+		return Err(VC_INVALID_ARGUMENT);
+	}
+	if (size as usize) < size_of::<T>() {
+		return Err(VC_INCOMPATIBLE_ABI);
+	}
+	unsafe {
+		out.write(value);
+		(*out.cast::<VcHeader>()).struct_size = size;
+	}
+	Ok(())
+}
+unsafe fn active<'a>(p: *const VcEngine) -> Result<&'a VcEngine> {
+	let e = unsafe { p.as_ref() }.ok_or(VC_INVALID_ARGUMENT)?;
+	if e.engine.is_closed() {
+		return Err(VC_CLOSED);
+	}
+	Ok(e)
+}
+unsafe fn text<'a>(p: *const c_char) -> Result<&'a str> {
+	if p.is_null() {
+		return Err(VC_INVALID_ARGUMENT);
+	}
+	unsafe { CStr::from_ptr(p) }.to_str().map_err(|_| VC_INVALID_ARGUMENT)
+}
+fn role(value: u8) -> Result<Role> {
+	Role::from_u8(value).ok_or(VC_INVALID_ARGUMENT)
+}
+fn finite(value: f64, min: f64, max: f64) -> bool {
+	value.is_finite() && (min..=max).contains(&value)
+}
+fn device(json: &str) -> Result<DeviceRef> {
+	let d: DeviceRef = serde_json::from_str(json).map_err(|_| VC_INVALID_ARGUMENT)?;
+	match &d {
+		DeviceRef::Bluetooth { id, .. } if id.is_empty() => return Err(VC_INVALID_ARGUMENT),
+		DeviceRef::Network { key, host, port, .. } => {
+			if !cfg!(feature = "network") {
+				return Err(VC_UNSUPPORTED);
+			}
+			if key.is_empty() || (!key.starts_with("net:") && (host.is_empty() || *port == 0)) {
+				return Err(VC_INVALID_ARGUMENT);
+			}
+		}
+		_ => {}
+	}
+	Ok(d)
+}
+fn submitted(e: &VcEngine) -> Result<()> {
+	if e.engine.is_closed() { Err(VC_CLOSED) } else { Ok(()) }
+}
+unsafe fn buffer(buf: *mut c_char, cap: usize, required: *mut usize) -> Result<()> {
+	if required.is_null() || (buf.is_null() && cap != 0) {
+		return Err(VC_INVALID_ARGUMENT);
+	}
+	unsafe { required.write(0) };
+	Ok(())
+}
+unsafe fn copy_out(text: &str, buf: *mut c_char, cap: usize, required: *mut usize) -> Result<()> {
+	let needed = text.len().checked_add(1).ok_or(VC_INTERNAL_ERROR)?;
+	unsafe { required.write(needed) };
+	if buf.is_null() || cap < needed {
+		return Err(VC_BUFFER_TOO_SMALL);
+	}
+	unsafe {
+		std::ptr::copy_nonoverlapping(text.as_ptr(), buf.cast(), text.len());
+		buf.add(text.len()).write(0);
+	}
+	Ok(())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vc_abi_version() -> u32 {
 	VC_ABI_VERSION
 }
-
+#[unsafe(no_mangle)]
+pub extern "C" fn vc_json_version() -> u32 {
+	VC_JSON_VERSION
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn vc_snapshot_size() -> usize {
-	size_of::<Snapshot>()
+	size_of::<VcSnapshot>()
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn vc_features() -> u32 {
+	VC_FEATURE_SIMULATED
+		| if cfg!(feature = "ble") { VC_FEATURE_BLE } else { 0 }
+		| if cfg!(feature = "network") { VC_FEATURE_NETWORK } else { 0 }
+}
+/// Returns immutable library-owned UTF-8. Never free this pointer; unknown codes return "Unknown status".
+#[unsafe(no_mangle)]
+pub extern "C" fn vc_status_message(status: VcStatus) -> *const c_char {
+	match status {
+		VC_OK => c"Success",
+		VC_NO_EVENT => c"No event",
+		VC_BUFFER_TOO_SMALL => c"Buffer too small",
+		VC_INVALID_ARGUMENT => c"Invalid argument",
+		VC_INCOMPATIBLE_ABI => c"Incompatible ABI or structure size",
+		VC_CLOSED => c"Engine closed",
+		VC_INTERNAL_ERROR => c"Internal failure",
+		VC_UNSUPPORTED => c"Unsupported build feature",
+		_ => c"Unknown status",
+	}
+	.as_ptr()
 }
 
-/// Starts an engine. Returns null if its threads could not start.
-#[unsafe(no_mangle)]
-pub extern "C" fn vc_create(flags: u32) -> *mut VcEngine {
-	guard(std::ptr::null_mut(), || {
-		let backend = if flags & VC_SIMULATED != 0 {
+export!(
+	fn vc_options_init(out: *mut VcEngineOptions, size: u32) {
+		unsafe { init(out, size, VcEngineOptions::default()) }
+	}
+);
+export!(
+	fn vc_settings_init(out: *mut VcSettings, size: u32) {
+		unsafe { init(out, size, VcSettings::default()) }
+	}
+);
+export!(
+	fn vc_ride_init(out: *mut VcRide, size: u32) {
+		unsafe { init(out, size, VcRide::default()) }
+	}
+);
+export!(
+	fn vc_snapshot_init(out: *mut VcSnapshot, size: u32) {
+		unsafe { init(out, size, VcSnapshot::default()) }
+	}
+);
+
+export!(
+	fn vc_create(options: *const VcEngineOptions, out: *mut *mut VcEngine) {
+		if out.is_null() || !unsafe { out.read() }.is_null() {
+			return Err(VC_INVALID_ARGUMENT);
+		}
+		let options = unsafe { input(options)? };
+		if options.flags & !VC_SIMULATED != 0 || options.reserved != 0 {
+			return Err(VC_INVALID_ARGUMENT);
+		}
+		let backend = if options.flags & VC_SIMULATED != 0 {
 			Backend::Simulated
 		} else {
 			Backend::Bluetooth
 		};
-		match Engine::new(backend) {
-			Ok(engine) => Box::into_raw(Box::new(VcEngine {
+		let engine = Engine::new(backend).map_err(|_| VC_INTERNAL_ERROR)?;
+		unsafe {
+			out.write(Box::into_raw(Box::new(VcEngine {
 				engine,
 				pending: Mutex::new(None),
-			})),
-			Err(_) => std::ptr::null_mut(),
+			})))
+		};
+		Ok(())
+	}
+);
+export!(
+	fn vc_destroy(owner: *mut *mut VcEngine) {
+		if owner.is_null() {
+			return Err(VC_INVALID_ARGUMENT);
 		}
-	})
-}
-
-/// Puts the trainer on a flat road, closes every link and frees the engine. Blocks for a few seconds at most.
-///
-/// # Safety
-/// `engine` must be null or a pointer returned by `vc_create`; it is invalid afterwards.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_destroy(engine: *mut VcEngine) {
-	if !engine.is_null() {
-		// SAFETY: guaranteed by the caller.
-		guard((), || drop(unsafe { Box::from_raw(engine) }));
+		let p = unsafe { owner.replace(std::ptr::null_mut()) };
+		if !p.is_null() {
+			drop(unsafe { Box::from_raw(p) });
+		}
+		Ok(())
 	}
-}
-
-/// # Safety
-/// `engine` must be valid or null; `out` must be null or point to a `VcSnapshot`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_snapshot(engine: *const VcEngine, out: *mut Snapshot) {
-	// SAFETY: guaranteed by the caller.
-	if let (Some(e), Some(out)) = (unsafe { self::engine(engine) }, unsafe { out.as_mut() }) {
-		*out = guard(Snapshot::default(), || e.engine.snapshot());
+);
+export!(
+	fn vc_snapshot(engine: *const VcEngine, out: *mut VcSnapshot) {
+		let h = unsafe { header(out)? };
+		let e = unsafe { active(engine)? };
+		let mut s = VcSnapshot::from(e.engine.snapshot());
+		s.header = h;
+		unsafe { out.write(s) };
+		Ok(())
 	}
-}
-
-/// Takes the next event as JSON. Returns 0 when there is none, otherwise the size it needs, NUL included. When that
-/// is more than `cap` nothing is written and the event waits for a call with a bigger buffer.
-///
-/// # Safety
-/// `engine` must be valid or null; `buf` must be null or point to `cap` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_next_event(engine: *const VcEngine, buf: *mut c_char, cap: usize) -> usize {
-	// SAFETY: guaranteed by the caller.
-	let Some(e) = (unsafe { self::engine(engine) }) else { return 0 };
-	guard(0, || {
-		let mut pending = e.pending.lock().unwrap();
+);
+export!(
+	fn vc_next_event(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) {
+		unsafe { buffer(buf, cap, required)? };
+		let e = unsafe { active(engine)? };
+		let mut pending = e.pending.lock().map_err(|_| VC_INTERNAL_ERROR)?;
 		if pending.is_none() {
-			*pending = e.engine.poll_event().and_then(|event| serde_json::to_string(&event).ok());
+			*pending = e
+				.engine
+				.poll_event()
+				.map(|event| serde_json::to_string(&event))
+				.transpose()
+				.map_err(|_| VC_INTERNAL_ERROR)?;
 		}
-		let Some(json) = pending.as_deref() else { return 0 };
-		// SAFETY: guaranteed by the caller.
-		let needed = unsafe { copy_out(json, buf, cap) };
-		if needed <= cap {
-			*pending = None;
+		let Some(json) = pending.as_deref() else {
+			return Err(VC_NO_EVENT);
+		};
+		unsafe { copy_out(json, buf, cap, required)? };
+		*pending = None;
+		Ok(())
+	}
+);
+export!(
+	fn vc_devices(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) {
+		unsafe { buffer(buf, cap, required)? };
+		let e = unsafe { active(engine)? };
+		let json = serde_json::to_string(&e.engine.devices()).map_err(|_| VC_INTERNAL_ERROR)?;
+		unsafe { copy_out(&json, buf, cap, required) }
+	}
+);
+export!(
+	fn vc_diagnostics(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) {
+		unsafe { buffer(buf, cap, required)? };
+		let e = unsafe { active(engine)? };
+		let json = serde_json::to_string(&e.engine.diagnostics()).map_err(|_| VC_INTERNAL_ERROR)?;
+		unsafe { copy_out(&json, buf, cap, required) }
+	}
+);
+export!(
+	fn vc_connect(engine: *const VcEngine, role_id: u8, json: *const c_char) {
+		let e = unsafe { active(engine)? };
+		let r = role(role_id)?;
+		let d = device(unsafe { text(json)? })?;
+		e.engine.connect(r, d);
+		submitted(e)
+	}
+);
+export!(
+	fn vc_connect_bluetooth(engine: *const VcEngine, role_id: u8, id: *const c_char) {
+		let e = unsafe { active(engine)? };
+		let r = role(role_id)?;
+		let id = unsafe { text(id)? };
+		if id.is_empty() {
+			return Err(VC_INVALID_ARGUMENT);
 		}
-		needed
-	})
-}
-
-/// Writes the devices found so far as a JSON array. Returns the size it needs, NUL included; nothing is written when
-/// that is more than `cap`.
-///
-/// # Safety
-/// `engine` must be valid or null; `buf` must be null or point to `cap` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_devices(engine: *const VcEngine, buf: *mut c_char, cap: usize) -> usize {
-	// SAFETY: guaranteed by the caller.
-	let Some(e) = (unsafe { self::engine(engine) }) else { return 0 };
-	let json = guard(String::from("[]"), || {
-		serde_json::to_string(&e.engine.devices()).unwrap_or_else(|_| "[]".into())
-	});
-	// SAFETY: guaranteed by the caller.
-	unsafe { copy_out(&json, buf, cap) }
-}
-
-/// Writes the trainer control state as a JSON object, or `null` without a trainer. Sizes work as for `vc_devices`.
-///
-/// # Safety
-/// `engine` must be valid or null; `buf` must be null or point to `cap` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_diagnostics(engine: *const VcEngine, buf: *mut c_char, cap: usize) -> usize {
-	// SAFETY: guaranteed by the caller.
-	let Some(e) = (unsafe { self::engine(engine) }) else { return 0 };
-	let json = guard(String::from("null"), || {
-		serde_json::to_string(&e.engine.diagnostics()).unwrap_or_else(|_| "null".into())
-	});
-	// SAFETY: guaranteed by the caller.
-	unsafe { copy_out(&json, buf, cap) }
-}
-
-fn device(json: Option<String>) -> Option<DeviceRef> {
-	serde_json::from_str(&json?).ok()
-}
-
-/// Connects a role to a device given as JSON, as `vc_devices` lists it. Returns 0, or -1 for a bad role or device.
-///
-/// # Safety
-/// `engine` must be valid or null; `device_json` must be null or a NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_connect(engine: *const VcEngine, role: u8, device_json: *const c_char) -> i32 {
-	// SAFETY: guaranteed by the caller.
-	let (Some(e), Some(role), Some(device)) = (
-		unsafe { self::engine(engine) },
-		self::role(role),
-		device(unsafe { text(device_json) }),
-	) else {
-		return -1;
-	};
-	e.engine.connect(role, device);
-	0
-}
-
-/// Sets the device a role reconnects to in the background, or forgets it when `device_json` is null.
-/// Returns 0, or -1 for a bad role or device.
-///
-/// # Safety
-/// `engine` must be valid or null; `device_json` must be null or a NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_remember(engine: *const VcEngine, role: u8, device_json: *const c_char) -> i32 {
-	// SAFETY: guaranteed by the caller.
-	let (Some(e), Some(role)) = (unsafe { self::engine(engine) }, self::role(role)) else {
-		return -1;
-	};
-	// SAFETY: guaranteed by the caller.
-	let json = unsafe { text(device_json) };
-	let parsed = device(json.clone());
-	if json.is_some() && parsed.is_none() {
-		return -1;
+		e.engine.connect(
+			r,
+			DeviceRef::Bluetooth {
+				id: id.into(),
+				name: String::new(),
+			},
+		);
+		submitted(e)
 	}
-	e.engine.remember(role, parsed);
-	0
-}
-
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_disconnect(engine: *const VcEngine, role: u8) {
-	// SAFETY: guaranteed by the caller.
-	if let (Some(e), Some(role)) = (unsafe { self::engine(engine) }, self::role(role)) {
-		e.engine.disconnect(role);
+);
+export!(
+	fn vc_connect_tcp(engine: *const VcEngine, host: *const c_char, port: u16) {
+		let e = unsafe { active(engine)? };
+		let host = unsafe { text(host)? };
+		if host.is_empty() || port == 0 {
+			return Err(VC_INVALID_ARGUMENT);
+		}
+		if !cfg!(feature = "network") {
+			return Err(VC_UNSUPPORTED);
+		}
+		e.engine.connect(
+			Role::Controller,
+			DeviceRef::Network {
+				key: format!("tcp:{host}:{port}"),
+				name: String::new(),
+				host: host.into(),
+				port,
+			},
+		);
+		submitted(e)
 	}
-}
-
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_scan(engine: *const VcEngine, duration_ms: u32) {
-	// SAFETY: guaranteed by the caller.
-	if let Some(e) = unsafe { self::engine(engine) } {
+);
+export!(
+	fn vc_remember(engine: *const VcEngine, role_id: u8, json: *const c_char) {
+		let e = unsafe { active(engine)? };
+		let r = role(role_id)?;
+		let d = if json.is_null() {
+			None
+		} else {
+			Some(device(unsafe { text(json)? })?)
+		};
+		e.engine.remember(r, d);
+		submitted(e)
+	}
+);
+export!(
+	fn vc_disconnect(engine: *const VcEngine, role_id: u8) {
+		let e = unsafe { active(engine)? };
+		e.engine.disconnect(role(role_id)?);
+		submitted(e)
+	}
+);
+export!(
+	fn vc_scan(engine: *const VcEngine, duration_ms: u32) {
+		let e = unsafe { active(engine)? };
+		if duration_ms == 0 {
+			return Err(VC_INVALID_ARGUMENT);
+		}
 		e.engine.scan(Duration::from_millis(duration_ms.into()));
+		submitted(e)
 	}
-}
-
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_stop_scan(engine: *const VcEngine) {
-	// SAFETY: guaranteed by the caller.
-	if let Some(e) = unsafe { self::engine(engine) } {
+);
+export!(
+	fn vc_stop_scan(engine: *const VcEngine) {
+		let e = unsafe { active(engine)? };
 		e.engine.stop_scan();
+		submitted(e)
 	}
-}
-
-/// # Safety
-/// `engine` must be valid or null; `settings` must be null or point to a `VcSettings`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_set_settings(engine: *const VcEngine, settings: *const VcSettings) {
-	// SAFETY: guaranteed by the caller.
-	if let (Some(e), Some(s)) = (unsafe { self::engine(engine) }, unsafe { settings.as_ref() }) {
+);
+export!(
+	fn vc_set_settings(engine: *const VcEngine, settings: *const VcSettings) {
+		let e = unsafe { active(engine)? };
+		let s = unsafe { input(settings)? };
+		if s.resistance_enabled > 1
+			|| s.virtual_shifting > 1
+			|| s.auto_reconnect > 1
+			|| s.control_mode > 1
+			|| s.reserved != 0
+			|| !finite(s.intensity, limits::MIN_INTENSITY, limits::MAX_INTENSITY)
+			|| !finite(s.grade_smoothing_s, limits::MIN_GRADE_SMOOTHING_S, limits::MAX_GRADE_SMOOTHING_S)
+			|| !finite(
+				s.wheel_circumference_m,
+				limits::MIN_WHEEL_CIRCUMFERENCE_M,
+				limits::MAX_WHEEL_CIRCUMFERENCE_M,
+			) {
+			return Err(VC_INVALID_ARGUMENT);
+		}
 		e.engine.set_settings(Settings {
 			resistance_enabled: s.resistance_enabled != 0,
+			virtual_shifting: s.virtual_shifting != 0,
+			auto_reconnect: s.auto_reconnect != 0,
+			control_mode: if s.control_mode == 0 { ControlMode::Sim } else { ControlMode::Erg },
 			intensity: s.intensity,
 			grade_smoothing_s: s.grade_smoothing_s,
-			virtual_shifting: s.virtual_shifting != 0,
 			wheel_circumference_m: s.wheel_circumference_m,
-			control_mode: if s.control_mode == 1 { ControlMode::Erg } else { ControlMode::Sim },
-			auto_reconnect: s.auto_reconnect != 0,
 		});
+		submitted(e)
 	}
-}
-
-/// Validates and copies {"ratios":[1,2,3],"starting_gear":2}. Returns -1 on invalid input; current gears survive.
-///
-/// # Safety
-/// `engine` must be valid or null; `json` must be null or a NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_set_gears(engine: *const VcEngine, json: *const c_char) -> i32 {
-	let (Some(e), Some(json)) = (unsafe { self::engine(engine) }, unsafe { text(json) }) else {
-		return -1;
-	};
-	let Ok(config) = serde_json::from_str::<GearConfig>(&json) else {
-		return -1;
-	};
-	e.engine.set_gears(config);
-	0
-}
-
-/// Sets exclusive workout ownership; NaN clears it. Returns -1 for an invalid target.
-///
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_set_workout_power(engine: *const VcEngine, watts: f64) -> i32 {
-	let Some(e) = (unsafe { self::engine(engine) }) else {
-		return -1;
-	};
-	e.engine
-		.set_workout_power(if watts.is_nan() { None } else { Some(watts) })
-		.map_or(-1, |_| 0)
-}
-
-/// What the ridden vehicle feels this frame; null when nothing is ridden, which returns the trainer to a flat road.
-///
-/// # Safety
-/// `engine` must be valid or null; `ride` must be null or point to a `VcRide`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_set_ride(engine: *const VcEngine, ride: *const VcRide) {
-	// SAFETY: guaranteed by the caller.
-	if let Some(e) = unsafe { self::engine(engine) } {
-		// SAFETY: guaranteed by the caller.
-		let ride = unsafe { ride.as_ref() }.map(|r| Ride {
-			gradient: r.gradient,
-			rolling_resistance: r.rolling_resistance,
-			slope_scale: r.slope_scale,
-			mass_kg: r.mass_kg,
-			drag_area_m2: r.drag_area_m2,
-		});
+);
+export!(
+	fn vc_set_gears(engine: *const VcEngine, config: *const VcGearConfig) {
+		let e = unsafe { active(engine)? };
+		let c = unsafe { input(config)? };
+		if c.ratios.is_null() || !(1..=64).contains(&c.count) || c.starting_gear > i32::MAX as u32 {
+			return Err(VC_INVALID_ARGUMENT);
+		}
+		let ratios = unsafe { std::slice::from_raw_parts(c.ratios, c.count as usize) }.to_vec();
+		let config = GearConfig::new(ratios, c.starting_gear as i32).map_err(|_| VC_INVALID_ARGUMENT)?;
+		e.engine.set_gears(config);
+		submitted(e)
+	}
+);
+export!(
+	fn vc_set_gears_json(engine: *const VcEngine, json: *const c_char) {
+		let e = unsafe { active(engine)? };
+		let config: GearConfig = serde_json::from_str(unsafe { text(json)? }).map_err(|_| VC_INVALID_ARGUMENT)?;
+		e.engine.set_gears(config);
+		submitted(e)
+	}
+);
+export!(
+	fn vc_set_workout_power(engine: *const VcEngine, watts: f64) {
+		let e = unsafe { active(engine)? };
+		e.engine
+			.set_workout_power(if watts.is_nan() { None } else { Some(watts) })
+			.map_err(|_| VC_INVALID_ARGUMENT)?;
+		submitted(e)
+	}
+);
+export!(
+	fn vc_set_ride(engine: *const VcEngine, ride: *const VcRide) {
+		let e = unsafe { active(engine)? };
+		let ride = if ride.is_null() {
+			None
+		} else {
+			let r = unsafe { input(ride)? };
+			if !r.gradient.is_finite()
+				|| !finite(r.rolling_resistance, 0.0, limits::MAX_CRR)
+				|| !finite(r.slope_scale, 0.0, f64::MAX)
+				|| !finite(r.mass_kg, 40.0, 200.0)
+				|| !finite(r.drag_area_m2, 0.0, limits::MAX_WIND_RESISTANCE / velocore::shifting::AIR_DENSITY)
+			{
+				return Err(VC_INVALID_ARGUMENT);
+			}
+			Some(Ride {
+				gradient: r.gradient,
+				rolling_resistance: r.rolling_resistance,
+				slope_scale: r.slope_scale,
+				mass_kg: r.mass_kg,
+				drag_area_m2: r.drag_area_m2,
+			})
+		};
 		e.engine.set_ride(ride);
+		submitted(e)
 	}
-}
-
-/// A ratio from the game's own drivetrain instead of the virtual gear; 0 or NaN goes back to the virtual gear.
-///
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_set_external_ratio(engine: *const VcEngine, ratio: f64) {
-	// SAFETY: guaranteed by the caller.
-	if let Some(e) = unsafe { self::engine(engine) } {
-		e.engine.set_external_ratio(Some(ratio).filter(|r| r.is_finite() && *r > 0.0));
+);
+export!(
+	fn vc_set_external_ratio(engine: *const VcEngine, ratio: f64) {
+		let e = unsafe { active(engine)? };
+		if ratio != 0.0 && !ratio.is_nan() && !finite(ratio, 0.1, 100.0) {
+			return Err(VC_INVALID_ARGUMENT);
+		}
+		e.engine
+			.set_external_ratio(if ratio == 0.0 || ratio.is_nan() { None } else { Some(ratio) });
+		submitted(e)
 	}
-}
-
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_shift(engine: *const VcEngine, delta: i32) {
-	// SAFETY: guaranteed by the caller.
-	if let Some(e) = unsafe { self::engine(engine) } {
+);
+export!(
+	fn vc_shift(engine: *const VcEngine, delta: i32) {
+		let e = unsafe { active(engine)? };
+		if !(-64..=64).contains(&delta) {
+			return Err(VC_INVALID_ARGUMENT);
+		}
 		e.engine.shift(delta);
+		submitted(e)
 	}
-}
-
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_set_gear(engine: *const VcEngine, gear: i32) {
-	// SAFETY: guaranteed by the caller.
-	if let Some(e) = unsafe { self::engine(engine) } {
+);
+export!(
+	fn vc_set_gear(engine: *const VcEngine, gear: i32) {
+		let e = unsafe { active(engine)? };
+		if !(1..=64).contains(&gear) {
+			return Err(VC_INVALID_ARGUMENT);
+		}
 		e.engine.set_gear(gear);
+		submitted(e)
 	}
-}
-
-/// # Safety
-/// `engine` must be valid or null.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_network_discovery(engine: *const VcEngine, on: u8) {
-	// SAFETY: guaranteed by the caller.
-	if let Some(e) = unsafe { self::engine(engine) } {
+);
+export!(
+	fn vc_network_discovery(engine: *const VcEngine, on: u8) {
+		let e = unsafe { active(engine)? };
+		if on > 1 {
+			return Err(VC_INVALID_ARGUMENT);
+		}
+		if on != 0 && !cfg!(feature = "network") {
+			return Err(VC_UNSUPPORTED);
+		}
 		e.engine.set_network_discovery(on != 0);
+		submitted(e)
 	}
-}
-
-/// The app name and version controllers are told about. Returns 0, or -1 for missing strings.
-///
-/// # Safety
-/// `engine` must be valid or null; `id` and `version` must be null or NUL-terminated strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vc_set_app(engine: *const VcEngine, id: *const c_char, version: *const c_char) -> i32 {
-	// SAFETY: guaranteed by the caller.
-	let (Some(e), Some(id), Some(version)) = (unsafe { self::engine(engine) }, unsafe { text(id) }, unsafe { text(version) }) else {
-		return -1;
-	};
-	e.engine.set_app(&id, &version);
-	0
-}
+);
+export!(
+	fn vc_set_app(engine: *const VcEngine, id: *const c_char, version: *const c_char) {
+		let e = unsafe { active(engine)? };
+		let (id, version) = (unsafe { text(id)? }, unsafe { text(version)? });
+		if id.is_empty() || version.is_empty() {
+			return Err(VC_INVALID_ARGUMENT);
+		}
+		e.engine.set_app(id, version);
+		submitted(e)
+	}
+);
 
 #[cfg(test)]
-mod tests {
-	use std::ffi::CString;
-	use std::mem::offset_of;
-
-	use super::*;
-
-	#[test]
-	fn snapshot_layout_matches_the_header() {
-		assert_eq!(size_of::<VcSettings>(), 32);
-		assert_eq!(offset_of!(VcSettings, control_mode), 3);
-		assert_eq!(offset_of!(VcSettings, intensity), 8);
-		assert_eq!(offset_of!(VcSettings, wheel_circumference_m), 24);
-		assert_eq!(size_of::<Snapshot>(), 128);
-		assert_eq!(offset_of!(Snapshot, roles), 4);
-		assert_eq!(offset_of!(Snapshot, power_watts), 40);
-		assert_eq!(offset_of!(Snapshot, gear), 72);
-		assert_eq!(offset_of!(Snapshot, gear_ratio), 80);
-		assert_eq!(offset_of!(Snapshot, acknowledged_grade_percent), 120);
-	}
-
-	#[test]
-	fn simulated_engine_round_trip() {
-		unsafe {
-			let e = vc_create(VC_SIMULATED);
-			assert!(!e.is_null());
-			let trainer = CString::new(r#"{"transport":"bluetooth","id":"trainer"}"#).unwrap();
-			assert_eq!(vc_connect(e, 0, trainer.as_ptr()), 0);
-			assert_eq!(vc_connect(e, 9, trainer.as_ptr()), -1);
-			let bad = CString::new("{").unwrap();
-			assert_eq!(vc_connect(e, 0, bad.as_ptr()), -1);
-			let mut snapshot = Snapshot::default();
-			for _ in 0..100 {
-				std::thread::sleep(Duration::from_millis(20));
-				vc_snapshot(e, &mut snapshot);
-				if snapshot.cadence_rpm == 90.0 {
-					break;
-				}
-			}
-			assert_eq!(snapshot.roles[0].state, 2);
-			assert_eq!(snapshot.cadence_rpm, 90.0);
-			let needed = vc_next_event(e, std::ptr::null_mut(), 0);
-			assert!(needed > 1, "an event waits for a buffer that fits");
-			let mut buf = vec![0 as c_char; needed];
-			assert_eq!(vc_next_event(e, buf.as_mut_ptr(), buf.len()), needed);
-			let json = CStr::from_ptr(buf.as_ptr()).to_str().unwrap();
-			assert!(json.starts_with('{') && json.contains("\"type\""), "{json}");
-			vc_destroy(e);
-		}
-	}
-}
+mod tests;
