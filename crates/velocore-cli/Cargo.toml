@@ -1,0 +1,21 @@
+[package]
+name = "velocore-cli"
+description = "Try trainers, sensors and controllers without a game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "velocore"
+path = "src/main.rs"
+
+[features]
+default = ["ble", "network"]
+ble = ["velocore/ble"]
+network = ["velocore/network"]
+
+[dependencies]
+velocore.workspace = true

@@ -1,0 +1,45 @@
+[package]
+name = "velocore"
+description = "Smart trainers, sensors and OpenBikeControl controllers for games: FTMS, virtual shifting, heart rate, power"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["ble", "network"]
+# The platform Bluetooth backend (WinRT, BlueZ, CoreBluetooth) through btleplug.
+ble = ["dep:btleplug", "dep:windows"]
+# OpenBikeControl over TCP, found through mDNS.
+network = ["dep:mdns-sd", "dep:socket2"]
+
+[dependencies]
+openbikecontrol = { path = "../openbikecontrol" }
+futures.workspace = true
+serde.workspace = true
+tokio.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+btleplug = { workspace = true, optional = true }
+mdns-sd = { workspace = true, optional = true }
+socket2 = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "net", "io-util"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen-futures.workspace = true
+gloo-timers = { version = "0.3", features = ["futures"] }
+web-time = "1"
+
+[target.'cfg(target_os = "windows")'.dependencies.windows]
+version = "0.62"
+optional = true
+features = ["Devices_Bluetooth", "Devices_Enumeration", "Foundation"]
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

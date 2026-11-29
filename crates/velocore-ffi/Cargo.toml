@@ -1,0 +1,22 @@
+[package]
+name = "velocore-ffi"
+description = "C ABI of velocore, for game mods in any language"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "velocore"
+crate-type = ["cdylib", "staticlib"]
+
+[features]
+default = ["ble", "network"]
+ble = ["velocore/ble"]
+network = ["velocore/network"]
+
+[dependencies]
+velocore.workspace = true
+serde_json.workspace = true

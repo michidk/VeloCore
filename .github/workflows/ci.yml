@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022, macos-15]
+    env:
+      VELOCORE_QUIET: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install D-Bus development files
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Lint without Bluetooth and network
+        if: runner.os == 'Linux'
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+      - name: C example against the header
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo build --locked -p velocore-ffi
+          cc -Wall -Wextra -Werror -std=c11 -D_POSIX_C_SOURCE=199309L examples/c/demo.c -Icrates/velocore-ffi/include -Ltarget/debug -lvelocore -o demo
+          LD_LIBRARY_PATH=target/debug DYLD_LIBRARY_PATH=target/debug ./demo
+
+  web:
+    name: Browser WebAssembly
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: '1.4.4'
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Install Wasm bindings generator
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+      - name: Check shared library with default features on Wasm
+        run: cargo check --locked -p velocore --target wasm32-unknown-unknown
+      - name: Lint browser bindings
+        run: cargo clippy --locked -p velocore-web --target wasm32-unknown-unknown -- -D warnings
+      - name: Build browser package
+        run: bun run build:web
+      - name: Test Web Bluetooth adapter
+        run: bun run test:web
+      - name: Test compiled Wasm engine with browser API mocks
+        env:
+          VELOCORE_QUIET: '1'
+        run: bun run test:wasm
+      - name: Verify browser dependency boundary
+        run: bun scripts/check-web-dependencies.mjs

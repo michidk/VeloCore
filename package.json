@@ -1,0 +1,10 @@
+{
+  "name": "velocore-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:web": "bun scripts/build-web.mjs",
+    "test:web": "bun test tests/web",
+    "test:wasm": "bun test tests/wasm"
+  }
+}
