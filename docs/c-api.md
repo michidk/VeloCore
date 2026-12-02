@@ -107,6 +107,39 @@ Role event errors are the snake-case names corresponding to the header's `VC_ERR
 
 ## Verification and examples
 
-`examples/c/demo.c` connects simulated trainer and heart-rate devices, configures typed gears, updates the road, reads telemetry and drains events with resizing. `tests/c/abi.c` compiles as both C11 and C++11 and checks the actual library's layouts, version negotiation, ownership and status behavior. Native CI runs the C/C++ consumers on Linux, macOS and Windows. The dependency-free `tests/java/AbiChecks.java` exercises the actual C library through Java FFM on Linux. Rust tests exercise truncated headers, larger structures, invalid configuration and UTF-8, event retries, closed actors, concurrency and repeated exclusive destruction.
+`examples/c/demo.c` connects simulated trainer and heart-rate devices, configures typed gears, updates the road, reads telemetry and drains events with resizing. `tests/c/abi.c` compiles as both C11 and C++11 and checks the actual library's layouts, version negotiation, ownership and status behavior. Native CI runs the C/C++ consumers on Linux, macOS and Windows. The dependency-free `tests/java/AbiChecks.java` exercises the actual C library through generated Java FFM bindings on Linux, macOS and Windows. Rust tests exercise truncated headers, larger structures, invalid configuration and UTF-8, event retries, closed actors, concurrency and repeated exclusive destruction.
 
 These are simulated and software-boundary checks. Physical trainers, Bluetooth permissions and OS-specific runtime behavior still need hardware testing.
+
+
+## Generated declarations
+
+Rust in `crates/velocore-ffi/src` defines the ABI layouts, constants and exports. cbindgen 0.29.4 generates the C header. OpenJDK jextract 25-jextract+2-4 generates the Java 25 FFM sources in [bindings/java](../bindings/java). Both outputs are checked in, so ordinary Rust and consumer builds need neither generator. The browser package continues using wasm-bindgen.
+
+Use Linux x86-64 as the canonical generation host, matching CI:
+
+```sh
+bun run setup:bindings
+bun run generate:bindings
+bun run check:bindings
+```
+
+Setup downloads checksum-pinned generator binaries into local `.codex/bindgen` tool state. jextract includes its own runtime. Check mode generates into a temporary directory, compares all output including stale Java files, and leaves tracked files untouched. Do not edit generated declarations. Move declaration comments into Rust, and keep the independent ABI size and offset assertions in the consumer tests.
+
+jextract resolves Linux `size_t` through C `unsigned long`. The generation script maps that layout to FFM's canonical `size_t` so the same Java sources work with Windows' 32-bit C `long` on supported 64-bit targets. The script rejects C long declarations that would make this mapping ambiguous. Explicit Rust exports retain the same shared panic boundary and ABI 4 layouts; flattening Rust's version fields preserves existing C field access.
+
+The native archives contain the C header. Java applications can compile the checked-in generated sources and use their own ownership wrapper. Load the absolute native library path with `System.load` before using `VeloCoreNative`, and run with `--enable-native-access=ALL-UNNAMED` for a classpath application. Named modules should enable access for their module instead. Keep the library loaded while calls or handles remain live.
+
+```java
+import dev.velocore.ffi.*;
+import java.lang.foreign.*;
+
+System.load(absoluteLibraryPath);
+try (Arena arena = Arena.ofConfined()) {
+    MemorySegment options = VcEngineOptions.allocate(arena);
+    int status = VeloCoreNative.vc_options_init(options, (int) VcEngineOptions.sizeof());
+    // Check status before using the initialized structure.
+}
+```
+
+`tests/java/AbiChecks.java` demonstrates complete create, configure, telemetry, event and destroy calls with generated accessors. Higher-level wrappers still own synchronization, lifecycle and status handling. Regeneration cannot establish that an ABI change is compatible; the independent C/C++ and Java checks retain fixed ABI 4 baselines.

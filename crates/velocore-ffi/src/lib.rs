@@ -24,19 +24,6 @@ fn boundary(body: impl FnOnce() -> Result<()>) -> VcStatus {
 		.map_or_else(|s| s, |()| VC_OK)
 }
 
-// Every fallible export shares the same panic boundary and pointer contract.
-macro_rules! export {
-	($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $body:block) => {
-		$(#[$meta])*
-		/// # Safety
-		/// Pointers and handle lifetimes must satisfy the contract in `include/velocore.h`.
-		#[unsafe(no_mangle)]
-		pub unsafe extern "C" fn $name($($arg: $ty),*) -> VcStatus {
-			boundary(|| $body)
-		}
-	};
-}
-
 unsafe fn header<T>(p: *const T) -> Result<VcHeader> {
 	if p.is_null() {
 		return Err(VC_INVALID_ARGUMENT);
@@ -160,29 +147,41 @@ pub extern "C" fn vc_status_message(status: VcStatus) -> *const c_char {
 	.as_ptr()
 }
 
-export!(
-	fn vc_options_init(out: *mut VcEngineOptions, size: u32) {
-		unsafe { init(out, size, VcEngineOptions::default()) }
-	}
-);
-export!(
-	fn vc_settings_init(out: *mut VcSettings, size: u32) {
-		unsafe { init(out, size, VcSettings::default()) }
-	}
-);
-export!(
-	fn vc_ride_init(out: *mut VcRide, size: u32) {
-		unsafe { init(out, size, VcRide::default()) }
-	}
-);
-export!(
-	fn vc_snapshot_init(out: *mut VcSnapshot, size: u32) {
-		unsafe { init(out, size, VcSnapshot::default()) }
-	}
-);
+/// Fill options defaults and version header. Reserved fields become zero. The output may be uninitialized.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_options_init(out: *mut VcEngineOptions, size: u32) -> VcStatus {
+	boundary(|| unsafe { init(out, size, VcEngineOptions::default()) })
+}
+/// Fill settings defaults and version header. Reserved fields become zero. The output may be uninitialized.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_settings_init(out: *mut VcSettings, size: u32) -> VcStatus {
+	boundary(|| unsafe { init(out, size, VcSettings::default()) })
+}
+/// Fill ride defaults and version header. Reserved fields become zero. The output may be uninitialized.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_ride_init(out: *mut VcRide, size: u32) -> VcStatus {
+	boundary(|| unsafe { init(out, size, VcRide::default()) })
+}
+/// Initialize snapshot and version header. Reserved fields become zero. The output may be uninitialized.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_snapshot_init(out: *mut VcSnapshot, size: u32) -> VcStatus {
+	boundary(|| unsafe { init(out, size, VcSnapshot::default()) })
+}
 
-export!(
-	fn vc_create(options: *const VcEngineOptions, out: *mut *mut VcEngine) {
+/// Create an engine. The output owner must start NULL; failure leaves it unchanged.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_create(options: *const VcEngineOptions, out: *mut *mut VcEngine) -> VcStatus {
+	boundary(|| {
 		if out.is_null() || !unsafe { out.read() }.is_null() {
 			return Err(VC_INVALID_ARGUMENT);
 		}
@@ -203,10 +202,15 @@ export!(
 			})))
 		};
 		Ok(())
-	}
-);
-export!(
-	fn vc_destroy(owner: *mut *mut VcEngine) {
+	})
+}
+/// Clear the owner before freeing. A NULL owned handle succeeds; owner itself must be non-NULL.
+/// Requires exclusive access and may wait approximately six seconds for hardware cleanup.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_destroy(owner: *mut *mut VcEngine) -> VcStatus {
+	boundary(|| {
 		if owner.is_null() {
 			return Err(VC_INVALID_ARGUMENT);
 		}
@@ -215,20 +219,32 @@ export!(
 			drop(unsafe { Box::from_raw(p) });
 		}
 		Ok(())
-	}
-);
-export!(
-	fn vc_snapshot(engine: *const VcEngine, out: *mut VcSnapshot) {
+	})
+}
+/// Copy telemetry. Initialize the output header before first use. Errors leave the snapshot untouched.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_snapshot(engine: *const VcEngine, out: *mut VcSnapshot) -> VcStatus {
+	boundary(|| {
 		let h = unsafe { header(out)? };
 		let e = unsafe { active(engine)? };
 		let mut s = VcSnapshot::from(e.engine.snapshot());
-		s.header = h;
+		s.struct_size = h.struct_size;
+		s.abi_version = h.abi_version;
 		unsafe { out.write(s) };
 		Ok(())
-	}
-);
-export!(
-	fn vc_next_event(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) {
+	})
+}
+/// Read the next JSON event. Required includes the terminal NUL and must be non-NULL.
+/// NULL buf with cap=0 queries without consuming. NULL with nonzero cap is invalid.
+/// Short buffers stay untouched. An empty queue returns NO_EVENT and required=0.
+/// Only a successful copy consumes the event. Retry BUFFER_TOO_SMALL if data grows.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_next_event(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) -> VcStatus {
+	boundary(|| {
 		unsafe { buffer(buf, cap, required)? };
 		let e = unsafe { active(engine)? };
 		let mut pending = e.pending.lock().map_err(|_| VC_INTERNAL_ERROR)?;
@@ -246,35 +262,53 @@ export!(
 		unsafe { copy_out(json, buf, cap, required)? };
 		*pending = None;
 		Ok(())
-	}
-);
-export!(
-	fn vc_devices(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) {
+	})
+}
+/// Read device JSON. Required includes the terminal NUL and must be non-NULL.
+/// NULL buf with cap=0 queries size. Short buffers stay untouched; retry BUFFER_TOO_SMALL.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_devices(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) -> VcStatus {
+	boundary(|| {
 		unsafe { buffer(buf, cap, required)? };
 		let e = unsafe { active(engine)? };
 		let json = serde_json::to_string(&e.engine.devices()).map_err(|_| VC_INTERNAL_ERROR)?;
 		unsafe { copy_out(&json, buf, cap, required) }
-	}
-);
-export!(
-	fn vc_diagnostics(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) {
+	})
+}
+/// Read diagnostics JSON. Required includes the terminal NUL and must be non-NULL.
+/// NULL buf with cap=0 queries size. Short buffers stay untouched; retry BUFFER_TOO_SMALL.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_diagnostics(engine: *const VcEngine, buf: *mut c_char, cap: usize, required: *mut usize) -> VcStatus {
+	boundary(|| {
 		unsafe { buffer(buf, cap, required)? };
 		let e = unsafe { active(engine)? };
 		let json = serde_json::to_string(&e.engine.diagnostics()).map_err(|_| VC_INTERNAL_ERROR)?;
 		unsafe { copy_out(&json, buf, cap, required) }
-	}
-);
-export!(
-	fn vc_connect(engine: *const VcEngine, role_id: u8, json: *const c_char) {
+	})
+}
+/// Connect using a JSON device identity returned by discovery or previously saved by the host.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_connect(engine: *const VcEngine, role_id: u8, json: *const c_char) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let r = role(role_id)?;
 		let d = device(unsafe { text(json)? })?;
 		e.engine.connect(r, d);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_connect_bluetooth(engine: *const VcEngine, role_id: u8, id: *const c_char) {
+	})
+}
+/// Connect a Bluetooth device by nonempty id and role.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_connect_bluetooth(engine: *const VcEngine, role_id: u8, id: *const c_char) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let r = role(role_id)?;
 		let id = unsafe { text(id)? };
@@ -289,10 +323,14 @@ export!(
 			},
 		);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_connect_tcp(engine: *const VcEngine, host: *const c_char, port: u16) {
+	})
+}
+/// Connect OpenBikeControl TCP as the controller role. Host must be nonempty and port nonzero.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_connect_tcp(engine: *const VcEngine, host: *const c_char, port: u16) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let host = unsafe { text(host)? };
 		if host.is_empty() || port == 0 {
@@ -311,10 +349,14 @@ export!(
 			},
 		);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_remember(engine: *const VcEngine, role_id: u8, json: *const c_char) {
+	})
+}
+/// Remember a JSON device identity. NULL explicitly forgets; malformed input never forgets.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_remember(engine: *const VcEngine, role_id: u8, json: *const c_char) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let r = role(role_id)?;
 		let d = if json.is_null() {
@@ -324,34 +366,50 @@ export!(
 		};
 		e.engine.remember(r, d);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_disconnect(engine: *const VcEngine, role_id: u8) {
+	})
+}
+/// Disconnect the selected role.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_disconnect(engine: *const VcEngine, role_id: u8) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		e.engine.disconnect(role(role_id)?);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_scan(engine: *const VcEngine, duration_ms: u32) {
+	})
+}
+/// Scan for devices for a nonzero duration in milliseconds.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_scan(engine: *const VcEngine, duration_ms: u32) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		if duration_ms == 0 {
 			return Err(VC_INVALID_ARGUMENT);
 		}
 		e.engine.scan(Duration::from_millis(duration_ms.into()));
 		submitted(e)
-	}
-);
-export!(
-	fn vc_stop_scan(engine: *const VcEngine) {
+	})
+}
+/// Stop scanning for devices.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_stop_scan(engine: *const VcEngine) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		e.engine.stop_scan();
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_settings(engine: *const VcEngine, settings: *const VcSettings) {
+	})
+}
+/// Apply validated settings. Unsupported control modes are reported through diagnostics.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_settings(engine: *const VcEngine, settings: *const VcSettings) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let s = unsafe { input(settings)? };
 		if s.resistance_enabled > 1
@@ -378,10 +436,14 @@ export!(
 			wheel_circumference_m: s.wheel_circumference_m,
 		});
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_gears(engine: *const VcEngine, config: *const VcGearConfig) {
+	})
+}
+/// Copy a validated ordered gear configuration before returning.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_gears(engine: *const VcEngine, config: *const VcGearConfig) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let c = unsafe { input(config)? };
 		if c.ratios.is_null() || !(1..=64).contains(&c.count) || c.starting_gear > i32::MAX as u32 {
@@ -391,27 +453,39 @@ export!(
 		let config = GearConfig::new(ratios, c.starting_gear as i32).map_err(|_| VC_INVALID_ARGUMENT)?;
 		e.engine.set_gears(config);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_gears_json(engine: *const VcEngine, json: *const c_char) {
+	})
+}
+/// Set gears from JSON with ratios and a one-based starting_gear.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_gears_json(engine: *const VcEngine, json: *const c_char) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let config: GearConfig = serde_json::from_str(unsafe { text(json)? }).map_err(|_| VC_INVALID_ARGUMENT)?;
 		e.engine.set_gears(config);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_workout_power(engine: *const VcEngine, watts: f64) {
+	})
+}
+/// A target of 0..32767 W owns trainer ERG exclusively. NaN clears workout ownership.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_workout_power(engine: *const VcEngine, watts: f64) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		e.engine
 			.set_workout_power(if watts.is_nan() { None } else { Some(watts) })
 			.map_err(|_| VC_INVALID_ARGUMENT)?;
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_ride(engine: *const VcEngine, ride: *const VcRide) {
+	})
+}
+/// Update road conditions. NULL ends the ride and neutralizes trainer load.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_ride(engine: *const VcEngine, ride: *const VcRide) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let ride = if ride.is_null() {
 			None
@@ -435,10 +509,14 @@ export!(
 		};
 		e.engine.set_ride(ride);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_external_ratio(engine: *const VcEngine, ratio: f64) {
+	})
+}
+/// Set an external ratio in 0.1..100. Zero or NaN clears it.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_external_ratio(engine: *const VcEngine, ratio: f64) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		if ratio != 0.0 && !ratio.is_nan() && !finite(ratio, 0.1, 100.0) {
 			return Err(VC_INVALID_ARGUMENT);
@@ -446,30 +524,42 @@ export!(
 		e.engine
 			.set_external_ratio(if ratio == 0.0 || ratio.is_nan() { None } else { Some(ratio) });
 		submitted(e)
-	}
-);
-export!(
-	fn vc_shift(engine: *const VcEngine, delta: i32) {
+	})
+}
+/// Shift by -64..64 gears, clamping at the configured drivetrain ends.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_shift(engine: *const VcEngine, delta: i32) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		if !(-64..=64).contains(&delta) {
 			return Err(VC_INVALID_ARGUMENT);
 		}
 		e.engine.shift(delta);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_gear(engine: *const VcEngine, gear: i32) {
+	})
+}
+/// Select a one-based gear in 1..64, clamping to the configured count.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_gear(engine: *const VcEngine, gear: i32) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		if !(1..=64).contains(&gear) {
 			return Err(VC_INVALID_ARGUMENT);
 		}
 		e.engine.set_gear(gear);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_network_discovery(engine: *const VcEngine, on: u8) {
+	})
+}
+/// Enable or disable network discovery. The boolean must be 0 or 1.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_network_discovery(engine: *const VcEngine, on: u8) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		if on > 1 {
 			return Err(VC_INVALID_ARGUMENT);
@@ -479,10 +569,14 @@ export!(
 		}
 		e.engine.set_network_discovery(on != 0);
 		submitted(e)
-	}
-);
-export!(
-	fn vc_set_app(engine: *const VcEngine, id: *const c_char, version: *const c_char) {
+	})
+}
+/// Set nonempty application id and version strings.
+/// # Safety
+/// Pointers and handle lifetimes must satisfy the contract in `docs/c-api.md`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vc_set_app(engine: *const VcEngine, id: *const c_char, version: *const c_char) -> VcStatus {
+	boundary(|| {
 		let e = unsafe { active(engine)? };
 		let (id, version) = (unsafe { text(id)? }, unsafe { text(version)? });
 		if id.is_empty() || version.is_empty() {
@@ -490,8 +584,8 @@ export!(
 		}
 		e.engine.set_app(id, version);
 		submitted(e)
-	}
-);
+	})
+}
 
 #[cfg(test)]
 mod tests;

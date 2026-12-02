@@ -52,7 +52,7 @@ fn abi_layout_and_defaults() {
 		let mut options = MaybeUninit::<VcEngineOptions>::uninit();
 		assert_eq!(vc_options_init(options.as_mut_ptr(), 16), VC_OK);
 		let options = options.assume_init();
-		assert_eq!(options.header.abi_version, 4);
+		assert_eq!(options.abi_version, 4);
 		assert_eq!(options.reserved, 0);
 		let mut settings = MaybeUninit::<VcSettings>::uninit();
 		assert_eq!(vc_settings_init(settings.as_mut_ptr(), 40), VC_OK);
@@ -76,8 +76,10 @@ fn truncated_and_newer_structures_do_not_touch_unknown_memory() {
 			abi_version: 4,
 		};
 		assert_eq!(vc_set_settings(rig.0, (&h as *const VcHeader).cast()), VC_INCOMPATIBLE_ABI);
-		let mut options = VcEngineOptions::default();
-		options.header.abi_version = 99;
+		let options = VcEngineOptions {
+			abi_version: 99,
+			..Default::default()
+		};
 		let mut e = null_mut();
 		assert_eq!(vc_create(&options, &mut e), VC_INCOMPATIBLE_ABI);
 		assert!(e.is_null());
@@ -90,9 +92,9 @@ fn truncated_and_newer_structures_do_not_touch_unknown_memory() {
 			snapshot: VcSnapshot::default(),
 			tail: [0xa5; 16],
 		};
-		extended.snapshot.header.struct_size = size_of::<Extended>() as u32;
+		extended.snapshot.struct_size = size_of::<Extended>() as u32;
 		assert_eq!(vc_snapshot(rig.0, &mut extended.snapshot), VC_OK);
-		assert_eq!(extended.snapshot.header.struct_size, size_of::<Extended>() as u32);
+		assert_eq!(extended.snapshot.struct_size, size_of::<Extended>() as u32);
 		assert_eq!(extended.tail, [0xa5; 16]);
 		let mut extended_options = [0u32; 8];
 		extended_options[0] = 32;
@@ -137,7 +139,8 @@ fn invalid_inputs_are_reported_and_configuration_survives() {
 		assert_eq!(vc_set_ride(rig.0, &r), VC_INVALID_ARGUMENT);
 		let ratios = [0.8, 1.3, 2.0];
 		let mut gears = VcGearConfig {
-			header: VcHeader::of::<VcGearConfig>(),
+			struct_size: size_of::<VcGearConfig>() as u32,
+			abi_version: VC_ABI_VERSION,
 			ratios: ratios.as_ptr(),
 			count: 3,
 			starting_gear: 2,

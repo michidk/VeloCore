@@ -58,13 +58,31 @@ jobs:
           "./abi-cpp$suffix"
           "./demo$suffix"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        if: runner.os == 'Linux'
         with:
           distribution: temurin
           java-version: '25'
-      - name: Java FFM ABI consumer
-        if: runner.os == 'Linux'
-        run: java --enable-native-access=ALL-UNNAMED tests/java/AbiChecks.java "$PWD/target/debug/libvelocore.so"
+      - name: Generated Java FFM ABI consumer
+        shell: bash
+        run: |
+          javac -d abi-java bindings/java/dev/velocore/ffi/*.java tests/java/AbiChecks.java
+          case "$RUNNER_OS" in
+            Windows) library=velocore.dll ;;
+            macOS) library=libvelocore.dylib ;;
+            *) library=libvelocore.so ;;
+          esac
+          java --enable-native-access=ALL-UNNAMED -cp abi-java AbiChecks "$PWD/target/debug/$library"
+
+  bindings:
+    name: Generated bindings drift
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.4'
+      - run: bun run setup:bindings
+      - run: bun run check:bindings
 
   web:
     name: Browser WebAssembly

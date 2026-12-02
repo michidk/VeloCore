@@ -5,6 +5,9 @@
   "scripts": {
     "build:web": "bun scripts/build-web.mjs",
     "test:web": "bun test tests/web",
-    "test:wasm": "bun test tests/wasm"
+    "test:wasm": "bun test tests/wasm",
+    "setup:bindings": "bun scripts/setup-bindings.mjs",
+    "generate:bindings": "bun scripts/generate-bindings.mjs",
+    "check:bindings": "bun scripts/generate-bindings.mjs --check"
   }
 }

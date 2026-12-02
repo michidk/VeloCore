@@ -9,7 +9,7 @@ README.md describes what it does; this file is for working on the code.
 | --- | --- |
 | `crates/openbikecontrol` | Pure OpenBikeControl codec and controller input state, independent of VeloCore and all I/O. |
 | `crates/velocore` | The library. Pure protocol modules (`ftms`, `sensors`, `shifting`, `pacing`, `limits`) and the `engine` that runs them against devices. |
-| `crates/velocore-ffi` | The C ABI, built as `velocore.dll` / `libvelocore.so` / `libvelocore.dylib`, declared by hand in `include/velocore.h`. |
+| `crates/velocore-ffi` | The C ABI, built as `velocore.dll` / `libvelocore.so` / `libvelocore.dylib`, generated into `include/velocore.h` with cbindgen. |
 | `crates/velocore-web` | Browser Web Bluetooth adapter and Wasm/JavaScript bindings over the same engine. |
 | `crates/velocore-cli` | A command line tool for trying hardware without a game. |
 
@@ -20,7 +20,7 @@ README.md describes what it does; this file is for working on the code.
   with simulated devices. Engine behaviour is tested against the fake with tokio's paused clock in `engine/tests.rs`.
 - `engine/execution.rs` owns target-specific tasks and clocks. Native shared pointers and futures retain thread safety; Wasm uses local tasks and Rc. Keep all sockets, runtime construction and btleplug dependencies native-only. Browser chooser calls must happen before yielding in a user gesture.
 - Features: `ble` (btleplug) and `network` (OpenBikeControl over TCP and mDNS), both on by default.
-- The C header is written by hand. ABI 4 uses versioned ABI-owned layouts and explicit status codes; see `docs/c-api.md`. Keep ABI structs independent of engine structs, reserved bytes initialized, and all fallible exports inside the shared panic boundary. When an ABI struct or exported function changes, update the header,
+- The C header and low-level Java FFM bindings are generated. Run `bun run setup:bindings` once on Linux x86-64, then `bun run generate:bindings` after changing Rust declarations. `bun run check:bindings` rejects drift. ABI 4 uses versioned ABI-owned layouts and explicit status codes; see `docs/c-api.md`. Keep ABI structs independent of engine structs, reserved bytes initialized, and all fallible exports inside the shared panic boundary. When an ABI struct or exported function changes, regenerate the bindings and update
   the layout test in `velocore-ffi`, the C/C++ contract checks in `tests/c/abi.c`, and bump `VC_ABI_VERSION` when
   the change is incompatible.
 - Player-facing text never comes from this library. Errors are stable `ErrorKind` codes that hosts translate.
