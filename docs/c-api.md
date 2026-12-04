@@ -143,3 +143,10 @@ try (Arena arena = Arena.ofConfined()) {
 ```
 
 `tests/java/AbiChecks.java` demonstrates complete create, configure, telemetry, event and destroy calls with generated accessors. Higher-level wrappers still own synchronization, lifecycle and status handling. Regeneration cannot establish that an ABI change is compatible; the independent C/C++ and Java checks retain fixed ABI 4 baselines.
+
+
+## Native build ownership
+
+VeloCore owns the native build matrix in `.github/workflows/natives.yml`. Its reusable workflow accepts an immutable VeloCore `revision`. Consumers can call a pinned revision of that workflow and download its `velocore-natives-*` artifacts, which contain `<os>-<arch>/<library>` directories. VeloCore releases reuse the same workflow and publish platform archives containing the library, C header, Java sources and licenses.
+
+Generated Java declarations remain under `bindings/java` in this repository. Consumers should resolve them from a pinned VeloCore distribution or source archive instead of checking copies into their own repositories. They still own their host-specific lifecycle wrapper and bundle the appropriate library and license notices with their application.

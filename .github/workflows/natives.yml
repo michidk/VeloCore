@@ -1,0 +1,71 @@
+name: Native VeloCore artifacts
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Immutable VeloCore commit to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows-x86_64, os: windows-2022, target: x86_64-pc-windows-msvc, file: velocore.dll }
+          - { platform: windows-aarch64, os: windows-2022, target: aarch64-pc-windows-msvc, file: velocore.dll }
+          # The oldest supported Ubuntu keeps the glibc requirement low, so the library loads on older distributions.
+          - { platform: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, file: libvelocore.so }
+          - { platform: linux-aarch64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, file: libvelocore.so }
+          - { platform: macos-x86_64, os: macos-15, target: x86_64-apple-darwin, file: libvelocore.dylib }
+          - { platform: macos-aarch64, os: macos-15, target: aarch64-apple-darwin, file: libvelocore.dylib }
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: michidk/velocore
+          ref: ${{ inputs.revision }}
+      - name: Install D-Bus development files
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p velocore-ffi --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          dir="velocore-${{ inputs.revision }}-${{ matrix.platform }}"
+          mkdir -p "$dir/include" "$dir/java" "native-artifacts/${{ matrix.platform }}"
+          native_output=$(cargo metadata --no-deps --format-version 1 | python -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+          if [ "$RUNNER_OS" = Windows ]; then native_output=$(cygpath -u "$native_output"); fi
+          cp "$native_output/${{ matrix.target }}/release/${{ matrix.file }}" "$dir/"
+          cp "$dir/${{ matrix.file }}" "native-artifacts/${{ matrix.platform }}/"
+          cp crates/velocore-ffi/include/velocore.h "$dir/include/"
+          cp LICENSE THIRD-PARTY.txt "$dir/"
+          cp -r bindings/java/. "$dir/java/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a -tzip "$dir.zip" "$dir" >/dev/null; else zip -qr "$dir.zip" "$dir"; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: velocore-release-${{ matrix.platform }}
+          path: velocore-*.zip
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: velocore-natives-${{ matrix.platform }}
+          path: native-artifacts/
+          if-no-files-found: error
+
